@@ -1,0 +1,119 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+#
+# Copyright (C) 2018 Aleksandr V. Piskunov <aleksandr.v.piskunov@gmail.com>.
+# Copyright (C) 2015-2018 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
+#
+# With an interface argument, track DNS changes for its AmneziaWG peers.
+# Without arguments, re-resolve hostnames for inactive peers from cron.
+# Use it for peers with a frequently changing dynamic IP.
+# Cron mode requires persistent_keepalive, recommended value is 25 seconds.
+#
+# Run this script from cron every minute:
+# echo '* * * * * /usr/bin/amneziawg_watchdog' >> /etc/crontabs/root
+
+# shellcheck disable=SC1091,SC3043
+
+. /lib/functions.sh
+
+endpoint_matches() {
+  local current
+  current=$(awg show "$iface" endpoints | awk -v key="$public_key" '
+    $1 == key {
+      sub(/:[0-9]+$/, "", $2)
+      gsub(/[][]/, "", $2)
+      print $2
+    }')
+  [ -n "$current" ] && echo "$ips" | grep -qxF "$current"
+}
+
+check_endpoint() {
+  local ips previous
+
+  awg show "$iface" peers | grep -qxF "$public_key" || return 0
+  ips=$(resolveip -t 5 "$endpoint_host" 2>/dev/null | sort -u)
+  if [ -z "$ips" ]; then
+    retry=10
+    return 0
+  fi
+
+  # Leave a roaming peer alone while the DNS answer is unchanged.
+  config_get previous "$cfg" watchdog_ips
+  [ "$ips" = "$previous" ] && return 0
+  if ! endpoint_matches; then
+    awg set "$iface" peer "$public_key" endpoint "$endpoint_host:$endpoint_port" || return 0
+    endpoint_matches || return 0
+  fi
+  config_set "$cfg" watchdog_ips "$ips"
+}
+
+check_peer_activity() {
+  local cfg="$1"
+  local iface="$2"
+  local disabled
+  local watchdog
+  local public_key
+  local endpoint_host
+  local endpoint_port
+  local persistent_keepalive
+  local last_handshake
+  local idle_seconds
+
+  config_get_bool disabled "${cfg}" "disabled" 0
+  config_get public_key    "${cfg}" "public_key"
+  config_get endpoint_host "${cfg}" "endpoint_host"
+  config_get endpoint_port "${cfg}" "endpoint_port" 51820
+  config_get_bool watchdog "${cfg}" "watchdog" 1
+
+  if [ "${disabled}" -eq 1 ]; then
+    # skip disabled peers
+    return 0
+  fi
+
+  [ "$watchdog" = 1 ] && [ -n "$public_key" ] || return 0
+  case "$endpoint_host" in
+    ""|*:*|-*) return 0 ;;
+    *[!0-9.]*) ;;
+    *) return 0 ;;
+  esac
+
+  if [ "$3" = "dns" ]; then
+    check_endpoint
+    return 0
+  fi
+
+  persistent_keepalive=$(awg show "${iface}" persistent-keepalive | grep -F "${public_key}" | awk '{print $2}')
+  if [ -z "${persistent_keepalive}" ] || [ "${persistent_keepalive}" = "off" ]; then return 0; fi
+
+  # re-resolve endpoint hostname if not responding for too long
+  last_handshake=$(awg show "${iface}" latest-handshakes | grep -F "${public_key}" | awk '{print $2}')
+  [ -z "${last_handshake}" ] && return 0;
+  idle_seconds=$(($(date +%s)-${last_handshake}))
+  [ ${idle_seconds} -lt 150 ] && return 0;
+  logger -t "amneziawg_monitor" "${iface} endpoint ${endpoint_host}:${endpoint_port} is not responding for ${idle_seconds} seconds, trying to re-resolve hostname"
+  awg set "${iface}" peer "${public_key}" endpoint "${endpoint_host}:${endpoint_port}"
+}
+
+config_load network
+if [ -n "$1" ]; then
+  iface="$1"
+  config_get interval "$iface" watchdog_interval 60
+  [ "$interval" -ge 10 ] 2>/dev/null || interval=10
+  trap 'exit 0' TERM INT
+  while :; do
+    retry=
+    config_foreach check_peer_activity "amneziawg_${iface}" "$iface" dns
+    sleep "${retry:-$interval}" &
+    wait $!
+  done
+fi
+
+# query ubus for all active wireguard interfaces
+awg_ifaces=$(ubus -S call network.interface dump | jsonfilter -e '@.interface[@.up=true]' | jsonfilter -a -e '@[@.proto="amneziawg"].interface' | tr "\n" " ")
+
+# check every peer in every active wireguard interface
+for iface in $awg_ifaces; do
+  config_get_bool managed "$iface" watchdog 0
+  [ "$managed" = 1 ] && continue
+  config_foreach check_peer_activity "amneziawg_${iface}" "${iface}"
+done
